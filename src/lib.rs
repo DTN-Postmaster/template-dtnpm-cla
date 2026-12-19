@@ -7,6 +7,11 @@ pub mod driver;
 pub mod error;
 
 pub use cla::TemplateCla;
-pub use config::{ClaConfig, PeerEntry};
-pub use driver::{Driver, DriverCommand, from_cla_address, to_cla_address};
+pub use config::{
+    ClaConfig, ContactWindow, OperatingMode, PeerEntry, RetryBackoffConfig, ScheduleMetadata,
+};
+pub use driver::{
+    Driver, DriverCommand, DriverDeps, DriverSnapshot, LifecycleState, LoopbackTransport,
+    PeerSnapshot, SessionCancelController, Transport, from_cla_address, to_cla_address,
+};
 pub use error::{Error, Result};

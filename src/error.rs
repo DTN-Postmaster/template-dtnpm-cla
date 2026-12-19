@@ -24,6 +24,24 @@ pub enum Error {
     #[error("Connection refused or aborted by peer")]
     ConnectionFailed,
 
+    #[error("Operation aborted by lifecycle transition")]
+    Aborted,
+
+    #[error("CLA or peer is inactive: {0}")]
+    Inactive(String),
+
+    #[error("Inbound bundle rejected by BPSec policy: {0}")]
+    Unauthenticated(String),
+
+    #[error("Unknown peer: {0}")]
+    UnknownPeer(String),
+
+    #[error("Retry limit exhausted after {attempts} attempt(s)")]
+    RetriesExhausted { attempts: u32 },
+
+    #[error("Contact window expired")]
+    WindowExpired,
+
     #[error("Session busy")]
     Busy,
 
