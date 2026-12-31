@@ -6,21 +6,32 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
 
 jobs:
   audit-and-test:
     name: Security & Quality Verification
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
 
     steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+
       - name: Check out hardy dependency
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: loic-fejoz/hardy
           path: hardy
           ref: main-dtnpm
+          persist-credentials: false
 
       - name: Resolve sibling branch refs
         id: sibling-refs
@@ -42,11 +53,13 @@ jobs:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
           ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
+          persist-credentials: false
 
       - name: Check out template-dtnpm-cla
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dtn-postmaster/template-dtnpm-cla
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -63,8 +76,10 @@ jobs:
         if: steps.protoc-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip"
+          echo "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip" | sha256sum -c -
           mkdir -p "$HOME/.local/protoc"
           unzip -q /tmp/protoc.zip -d "$HOME/.local/protoc"
+          rm -f /tmp/protoc.zip
       - name: Add protoc to PATH
         run: echo "$HOME/.local/protoc/bin" >> "$GITHUB_PATH"
 
@@ -84,10 +99,30 @@ jobs:
         if: steps.gitleaks-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.local/gitleaks"
           tar -xzf /tmp/gitleaks.tar.gz -C "$HOME/.local/gitleaks" gitleaks
+          rm -f /tmp/gitleaks.tar.gz
       - name: Add gitleaks to PATH
         run: echo "$HOME/.local/gitleaks" >> "$GITHUB_PATH"
+      - name: Cache zizmor
+        id: zizmor-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/zizmor
+          key: zizmor-1.33.1-linux-x86_64
+      - name: Install zizmor (cache miss)
+        if: steps.zizmor-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/zizmor.tar.gz "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  /tmp/zizmor.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/zizmor" /tmp/zizmor-extract
+          tar -xzf /tmp/zizmor.tar.gz -C /tmp/zizmor-extract
+          find /tmp/zizmor-extract -maxdepth 2 -type f -name zizmor -exec install -m 0755 {} "$HOME/.local/zizmor/zizmor" \;
+          test -x "$HOME/.local/zizmor/zizmor"
+          rm -rf /tmp/zizmor.tar.gz /tmp/zizmor-extract
+      - name: Add zizmor to PATH
+        run: echo "$HOME/.local/zizmor" >> "$GITHUB_PATH"
 
       - name: Run strict security check
         run: |

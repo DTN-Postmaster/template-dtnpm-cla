@@ -15,9 +15,10 @@ use hardy_bpv7::eid::{Eid, NodeId};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 
 use template_dtnpm_cla::{
-    ClaConfig, ContactWindow, Driver, DriverDeps, Error, LifecycleState, LoopbackTransport,
-    OperatingMode, PeerEntry, RetryBackoffConfig, ScheduleMetadata, SessionCancelController,
-    TemplateCla, Transport, from_cla_address, to_cla_address,
+    ClaConfig, ContactWindow, DEFAULT_MAX_ACTIVE_SESSIONS, Driver, DriverDeps, Error,
+    LifecycleState, LoopbackTransport, OperatingMode, PeerEntry, RetryBackoffConfig,
+    ScheduleMetadata, SessionCancelController, TemplateCla, Transport, from_cla_address,
+    to_cla_address,
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -1839,5 +1840,35 @@ async fn test_connect_transport_with_backoff_guards_non_active_states() -> TestR
     ));
     assert_eq!(t_manual.connects(), 0);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_active_sessions_map_is_bounded_with_eviction() -> TestResult {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+    let mut driver = Driver::new(DriverDeps {
+        config: ClaConfig::default(),
+        sink: Arc::new(MockSink::new()),
+        tasks: Arc::new(TaskPool::new()),
+        peers: Arc::new(RwLock::new(HashMap::new())),
+        transport: Arc::new(LoopbackTransport),
+        keystore: Arc::new(DirectionalKeyStore::empty()),
+        cancel_ctrl: Arc::new(SessionCancelController::new()),
+        cmd_rx,
+    });
+
+    let total = DEFAULT_MAX_ACTIVE_SESSIONS + 64;
+    for idx in 0..total {
+        let target = format!("127.0.0.1:{}", 10_000 + idx);
+        let res = driver
+            .send_bundle(&target, Bytes::from_static(b"bundle"))
+            .await?;
+        assert!(matches!(res, ForwardBundleResult::Sent));
+    }
+
+    assert_eq!(
+        driver.snapshot().active_session_count,
+        DEFAULT_MAX_ACTIVE_SESSIONS
+    );
     Ok(())
 }

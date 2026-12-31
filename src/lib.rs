@@ -11,7 +11,8 @@ pub use config::{
     ClaConfig, ContactWindow, OperatingMode, PeerEntry, RetryBackoffConfig, ScheduleMetadata,
 };
 pub use driver::{
-    Driver, DriverCommand, DriverDeps, DriverSnapshot, LifecycleState, LoopbackTransport,
-    PeerSnapshot, SessionCancelController, Transport, from_cla_address, to_cla_address,
+    DEFAULT_MAX_ACTIVE_SESSIONS, Driver, DriverCommand, DriverDeps, DriverSnapshot, LifecycleState,
+    LoopbackTransport, PeerSnapshot, SessionCancelController, Transport, from_cla_address,
+    to_cla_address,
 };
 pub use error::{Error, Result};
