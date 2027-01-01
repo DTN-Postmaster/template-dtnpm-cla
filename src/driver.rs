@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use dtnpm_core::backoff::ExponentialBackoff;
+use dtnpm_core::bounded::BoundedSet;
 use dtnpm_core::security::{AuthStatus, DirectionalKeyStore, verify_bundle};
 use hardy_async::{CancellationToken, TaskPool, async_trait};
 use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink};
@@ -22,6 +23,9 @@ use crate::config::{ClaConfig, OperatingMode, PeerEntry, ScheduleMetadata};
 use crate::error::{Error, Result};
 
 static NEXT_DRIVER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Default hard upper bound on tracked active peer sessions in [`Driver`].
+pub const DEFAULT_MAX_ACTIVE_SESSIONS: usize = 1024;
 
 /// Exclusive lifecycle state for a CLA or peer slot (ADR 0001 / ADR 0026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +457,7 @@ pub struct Driver {
     event_tx: mpsc::Sender<DriverEvent>,
     event_rx: mpsc::Receiver<DriverEvent>,
     active_sessions: HashMap<String, Session>,
+    session_order: BoundedSet<String>,
 }
 
 impl Driver {
@@ -510,6 +515,7 @@ impl Driver {
             event_tx,
             event_rx,
             active_sessions: HashMap::new(),
+            session_order: BoundedSet::new(DEFAULT_MAX_ACTIVE_SESSIONS),
         }
     }
 
@@ -611,11 +617,38 @@ impl Driver {
         // Teardown on shutdown/unregister.
         self.cancel_ctrl.cancel_and_rotate();
         self.withdraw_all_peer_routes().await;
-        self.active_sessions.clear();
+        self.clear_sessions();
         info!(
             driver_id = self.driver_instance_id,
             "Driver loop terminated for template-dtnpm-cla"
         );
+    }
+
+    fn record_session(&mut self, target: String, node_id: Option<NodeId>) {
+        if self.active_sessions.contains_key(&target) {
+            self.session_order.remove(&target);
+        }
+        if let Some(evicted) = self.session_order.insert_evicting(target.clone()) {
+            self.active_sessions.remove(&evicted);
+        }
+        self.active_sessions.insert(
+            target.clone(),
+            Session {
+                target,
+                node_id,
+                last_activity: Instant::now(),
+            },
+        );
+    }
+
+    fn remove_session(&mut self, target: &str) {
+        self.active_sessions.remove(target);
+        self.session_order.remove(target);
+    }
+
+    fn clear_sessions(&mut self) {
+        self.active_sessions.clear();
+        self.session_order.clear();
     }
 
     async fn handle_event(&mut self, event: DriverEvent) {
@@ -649,14 +682,7 @@ impl Driver {
                     && self.cla_generation == cla_generation
                     && peer_still_valid
                 {
-                    self.active_sessions.insert(
-                        target.clone(),
-                        Session {
-                            target,
-                            node_id,
-                            last_activity: Instant::now(),
-                        },
-                    );
+                    self.record_session(target, node_id);
                 }
             }
         }
@@ -713,14 +739,7 @@ impl Driver {
             }
         }
 
-        self.active_sessions.insert(
-            target.clone(),
-            Session {
-                target,
-                node_id: parsed_id,
-                last_activity: Instant::now(),
-            },
-        );
+        self.record_session(target, parsed_id);
         Ok(())
     }
 
@@ -870,7 +889,7 @@ impl Driver {
                 true
             }
             DriverCommand::Disconnect { reply } => {
-                self.active_sessions.clear();
+                self.clear_sessions();
                 let _ = reply.send(Ok(()));
                 true
             }
@@ -889,7 +908,7 @@ impl Driver {
         if let Some(mut existing) = self.peer_slots.remove(&peer.node_id) {
             existing.cancel_and_refresh(&self.cancel_ctrl);
             let old_target = existing.entry.address.to_string();
-            self.active_sessions.remove(&old_target);
+            self.remove_session(&old_target);
             if existing.route_registered {
                 self.withdraw_peer_route(&existing.cla_address()).await;
             }
@@ -933,7 +952,7 @@ impl Driver {
         self.active_window_deadline = None;
         self.cancel_ctrl.cancel_and_rotate();
         self.reset_transport_backoff();
-        self.active_sessions.clear();
+        self.clear_sessions();
 
         let addrs_to_remove = self.cascade_peer_silence(LifecycleState::Disabled);
         for addr in addrs_to_remove {
@@ -1000,7 +1019,7 @@ impl Driver {
         // Defensively abort and reset backoff even if already disabled.
         self.cancel_ctrl.cancel_and_rotate();
         self.reset_transport_backoff();
-        self.active_sessions.clear();
+        self.clear_sessions();
 
         if !self.config.enabled || self.state == LifecycleState::Disabled {
             return Err(Error::Inactive(
@@ -1084,7 +1103,7 @@ impl Driver {
         self.cla_generation = self.cla_generation.saturating_add(1);
         self.cancel_ctrl.cancel_and_rotate();
         self.reset_transport_backoff();
-        self.active_sessions.clear();
+        self.clear_sessions();
 
         if self.active_window_deadline.take().is_some() && self.state.is_active() {
             self.state = dormant_state_for_mode(self.config.schedule.mode);
@@ -1189,7 +1208,7 @@ impl Driver {
             (slot.entry.address.to_string(), route, slot.entry.clone())
         };
 
-        self.active_sessions.remove(&target_to_remove);
+        self.remove_session(&target_to_remove);
         {
             let mut shared = self.peers.write().await;
             shared.insert(node_id.to_string(), updated_entry);
@@ -1262,7 +1281,7 @@ impl Driver {
             (slot.entry.address.to_string(), route)
         };
 
-        self.active_sessions.remove(&target_to_remove);
+        self.remove_session(&target_to_remove);
         if let Some(addr) = route_to_remove {
             self.withdraw_peer_route(&addr).await;
         }
@@ -1331,7 +1350,7 @@ impl Driver {
             (slot.entry.address.to_string(), route)
         };
 
-        self.active_sessions.remove(&target_to_remove);
+        self.remove_session(&target_to_remove);
         if let Some(addr) = route_to_remove {
             self.withdraw_peer_route(&addr).await;
         }
@@ -1524,7 +1543,7 @@ impl Driver {
                 self.state = dormant_state_for_mode(self.config.schedule.mode);
                 self.cancel_ctrl.cancel_and_rotate();
                 self.reset_transport_backoff();
-                self.active_sessions.clear();
+                self.clear_sessions();
                 for slot in self.peer_slots.values_mut() {
                     slot.cancel_and_refresh(&self.cancel_ctrl);
                     slot.active_window_deadline = None;
@@ -1551,7 +1570,9 @@ impl Driver {
             if slot.active_window_deadline.is_some_and(|d| now >= d) {
                 slot.active_window_deadline = None;
                 slot.cancel_and_refresh(&self.cancel_ctrl);
-                self.active_sessions.remove(&slot.entry.address.to_string());
+                let expired_target = slot.entry.address.to_string();
+                self.active_sessions.remove(&expired_target);
+                self.session_order.remove(&expired_target);
                 if slot.state.is_active() {
                     slot.state =
                         dormant_state_for_peer(self.config.schedule.mode, slot.entry.schedule.mode);
@@ -1690,14 +1711,7 @@ impl Driver {
         let res = execute_transmit_guarded(prep).await?;
 
         if matches!(res, ForwardBundleResult::Sent) {
-            self.active_sessions.insert(
-                target_key.clone(),
-                Session {
-                    target: target_key,
-                    node_id,
-                    last_activity: Instant::now(),
-                },
-            );
+            self.record_session(target_key, node_id);
         }
 
         Ok(res)
@@ -1823,14 +1837,7 @@ impl Driver {
 
         execute_inbound_dispatch_guarded(prep).await?;
 
-        self.active_sessions.insert(
-            source_key.clone(),
-            Session {
-                target: source_key,
-                node_id: peer_node,
-                last_activity: Instant::now(),
-            },
-        );
+        self.record_session(source_key, peer_node);
         Ok(())
     }
 
@@ -1868,8 +1875,15 @@ impl Driver {
     fn prune_stale_sessions(&mut self) {
         let timeout = self.config.session_idle_timeout;
         let now = Instant::now();
-        self.active_sessions
-            .retain(|_, session| now.duration_since(session.last_activity) < timeout);
+        let stale: Vec<String> = self
+            .active_sessions
+            .iter()
+            .filter(|(_, session)| now.duration_since(session.last_activity) >= timeout)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.remove_session(&key);
+        }
     }
 }
 

@@ -3,8 +3,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use dtnpm_core::secure_fs::{
+    DEFAULT_MAX_TOKEN_FILE_BYTES, open_regular_nofollow, resolve_cli_token, warn_if_permissive_mode,
+};
 use dtnpm_core::security::{DirectionalKeyStore, VerifyPolicy};
-use dtnpm_core::{BpaClient, GrpcBpaClient, resolve_grpc_port};
+use dtnpm_core::{BpaClient, ExposeSecret, GrpcBpaClient, SecretString, resolve_grpc_port};
 use template_dtnpm_cla::{ClaConfig, TemplateCla};
 use tracing::{info, warn};
 
@@ -28,7 +31,7 @@ struct Args {
 
     /// Optional Bearer authentication token (deprecated for security: prefer --token-file)
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token
     #[arg(long, env = "DTN_HDY_TOKEN_FILE")]
@@ -86,6 +89,12 @@ fn build_keystore(
             } else {
                 path.to_path_buf()
             };
+            if std::fs::symlink_metadata(&load_path).is_ok() {
+                let _ = open_regular_nofollow(&load_path).map_err(|e| {
+                    anyhow::anyhow!("Failed to open keystore '{}': {e}", path.display())
+                })?;
+                warn_if_permissive_mode(&load_path, "Keystore file");
+            }
             DirectionalKeyStore::load_or_init(&load_path)
                 .map_err(|e| anyhow::anyhow!("Failed to load keystore '{}': {e}", path.display()))?
         }
@@ -108,25 +117,10 @@ fn build_keystore(
 }
 
 fn resolve_bearer_token(
-    inline_token: Option<String>,
+    inline_token: Option<SecretString>,
     token_file: Option<&Path>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(path) = token_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read token file {}: {e}", path.display()))?;
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-
-    if let Some(tok) = inline_token.as_ref().filter(|t| !t.trim().is_empty()) {
-        warn!("Passing token via CLI argument is deprecated for security; prefer --token-file");
-        return Ok(Some(tok.clone()));
-    }
-
-    Ok(None)
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(inline_token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
 }
 
 #[tokio::main]
@@ -183,7 +177,7 @@ async fn main() -> anyhow::Result<()> {
 
     let grpc_client = Arc::new(GrpcBpaClient::with_auth(
         bpa_endpoint,
-        token.as_deref(),
+        token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     ));
 
@@ -210,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use dtnpm_core::ExposeSecret;
     use dtnpm_core::security::{Direction, DirectionalKeyStore, VerifyPolicy};
     use template_dtnpm_cla::ClaConfig;
 
@@ -220,16 +215,57 @@ mod tests {
         let tmp = tempfile::NamedTempFile::new()?;
         std::fs::write(tmp.path(), "  secret-token-from-file \n")?;
         let token = resolve_bearer_token(None, Some(tmp.path()))?;
-        assert_eq!(token.as_deref(), Some("secret-token-from-file"));
+        assert_eq!(
+            token.as_ref().map(ExposeSecret::expose_secret),
+            Some("secret-token-from-file")
+        );
+        let dbg_tok = format!("{token:?}");
+        assert!(!dbg_tok.contains("secret-token-from-file"));
+        assert!(dbg_tok.contains("REDACTED"));
         Ok(())
     }
 
     #[test]
-    fn test_resolve_bearer_token_rejects_empty_file() -> anyhow::Result<()> {
-        let tmp = tempfile::NamedTempFile::new()?;
-        std::fs::write(tmp.path(), "   \n")?;
-        let res = resolve_bearer_token(None, Some(tmp.path()));
-        assert!(res.is_err());
+    fn test_resolve_bearer_token_rejects_empty_oversized_and_symlink_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = dir.path().join("empty.token");
+        std::fs::write(&empty, "   \n")?;
+        assert!(resolve_bearer_token(None, Some(&empty)).is_err());
+
+        let oversized = dir.path().join("oversized.token");
+        std::fs::write(&oversized, "a".repeat(4097))?;
+        assert!(resolve_bearer_token(None, Some(&oversized)).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.token");
+            let link = dir.path().join("link.token");
+            std::fs::write(&real, "valid-secret\n")?;
+            std::os::unix::fs::symlink(&real, &link)?;
+            assert!(resolve_bearer_token(None, Some(&link)).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_args_debug_redacts_token_and_keystore_rejects_symlink() -> anyhow::Result<()> {
+        let secret = "cla-secret-bearer-token-12345";
+        let args = Args::try_parse_from(["template-dtnpm-cla", "--token", secret])?;
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("REDACTED"));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            let real = dir.path().join("keystore.toml");
+            let link = dir.path().join("keystore-link.toml");
+            let _seed = DirectionalKeyStore::load_or_init(&real)?;
+            std::os::unix::fs::symlink(&real, &link)?;
+            assert!(build_keystore(Some(&link), false).is_err());
+        }
+
         Ok(())
     }
 
